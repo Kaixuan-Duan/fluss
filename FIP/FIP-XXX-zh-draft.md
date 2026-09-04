@@ -96,8 +96,8 @@
 
 | Znode | 变更 |
 | --- | --- |
-| `PartitionRegistration`（`/.../partitions/<name>`） | 新增 optional `bucket_count`；serde `VERSION` 从 **1 → 2**。v1 数据中无此字段 → 读为 `null`。 |
-| `TableRegistration`（`/.../tables/<table>`） | 新增 `bucket_count_epoch`；serde `VERSION` 从 **1 → 2**。v1 数据中无此字段 → 读为 `0`，即该表从未被 ALTER 过。 |
+| `PartitionRegistration`（`/.../partitions/<name>`） | 新增可选 `bucket_count`。旧版本写入的数据无此字段 → 读为缺失。 |
+| `TableRegistration`（`/.../tables/<table>`） | 新增 `bucket_count_epoch`。旧版本写入的数据无此字段 → 读为 `0`，即该表从未被 ALTER 过。 |
 
 ### 配置和 DDL
 
@@ -187,7 +187,7 @@ ALTER 之前已经存在的分区，即"旧分区"，可能没有持久化自己
 
 后果：没有分区能在没有自己的 bucket 数的情况下观察到新表级桶数。回填和表级更新要么整体生效要么整体不生效，不存在"表级已变但旧分区还没有 bucket 数"的中间态。
 
-提交成功后，如果表启用了 auto-partitioning，`AutoPartitionManager` 的缓存 `TableInfo` 被刷新，使新建的自动分区从 ZK 现读新桶数并 stamp 到自己的注册信息里。
+提交成功后，如果表启用了 auto-partitioning，自动分区创建者持有的表元数据会被刷新，使新建的自动分区按提交后的新桶数创建。
 
 #### B.4 并发控制
 
@@ -203,7 +203,7 @@ ALTER `bucket.num` 在读取分区列表、计算回填、提交 ZK 事务的整
 
 *   湖传播失败：整个 ALTER 不起作用。 湖传播在 Fluss ZK 事务之前执行，如果湖不可达或湖 catalog 异常，ALTER 直接中止，Fluss 侧 ZK 事务不执行。湖侧没改，Fluss 侧也没改，全部回滚。用户重跑同一 ALTER 即可。
 
-*   湖传播成功但 Fluss ZK 失败：两侧不一致，报错提醒用户重跑。 湖侧已改为 `bucket.num` = N，但 Fluss 侧未改，`bucket.num` = 旧值，`bucket_count_epoch`不变。此时自动重试 ZK 事务，最多 3 次。超过 3 次后抛 `FlussRuntimeException`报错提醒用户。用户手动重跑同一 ALTER 时，重传湖，但湖传播幂等不产生副作用，重复设同一个 N 值。Fluss 侧 ZK重试提交。如果用户不重跑，虽然不影响正确性（tiering writer 用 Fluss 侧分区级桶数覆盖 Paimon BUCKET），但两侧状态不一致。
+*   湖传播成功但 Fluss ZK 失败：两侧不一致，报错提醒用户重跑。 湖侧已改为 `bucket.num` = N，但 Fluss 侧未改，`bucket.num` = 旧值，`bucket_count_epoch`不变。此时在有限次数内自动重试 ZK 事务；重试耗尽后 ALTER 显式失败并提醒用户重跑。用户手动重跑同一 ALTER 时，重传湖，但湖传播幂等不产生副作用，重复设同一个 N 值。Fluss 侧 ZK重试提交。如果用户不重跑，虽然不影响正确性（tiering writer 用 Fluss 侧分区级桶数覆盖 Paimon BUCKET），但两侧状态不一致。
 
 *   tiering service 在读写时同时接触两侧，它读Fluss 元数据的表级桶数和 Paimon schema，如果两者不一致，报警提醒用户重跑 ALTER，使两侧收敛。
 
@@ -223,8 +223,8 @@ ALTER `bucket.num` 在读取分区列表、计算回填、提交 ZK 事务的整
 
 | 场景 | 恢复策略 |
 | --- | --- |
-| ZK 事务发送后、coordinator 收到响应前 crash | coordinator 重启后从 ZK 读当前状态判断是否已提交：读表注册信息，如果 `bucket.num` = 新值 N 且 `bucket_count_epoch` = 旧值+1，则已提交，ALTER 已完成；如果 `bucket.num` = 旧值且 `bucket_count_epoch` = 旧值，则未提交，ALTER 未生效，用户重跑。 |
-| ZK 事务成功后 coordinator crash | ZK 事务已提交（`bucket.num` = N ，`bucket_count_epoch` = 旧值+1，所有分区 backfill 完成）。AutoPartitionManager 在下次事件处理时刷新。无需特殊处理。 |
+| ZK 事务发送后、coordinator 收到响应前 crash | coordinator 重启后从 ZK 读当前状态判断事务是否已提交——已提交状态可由表注册信息自识别。已提交则 ALTER 已完成；未提交则 ALTER 未生效，用户重跑。 |
+| ZK 事务成功后 coordinator crash | ZK 事务已提交，依赖组件在各自的下一轮刷新中拿到新状态。无需特殊处理。 |
 
 ### C. 读写路径的路由契约
 
@@ -236,30 +236,30 @@ ALTER `bucket.num` 在读取分区列表、计算回填、提交 ZK 事务的整
 
 #### C.2 写路径
 
-| 组件 | 在写路径上的角色 |
+| 角色 | 职责 |
 | --- | --- |
-| `WriterClient` | 从集群元数据取目标分区的桶数来分配 bucket |
-| `WriteBatch` | 创建时锚定桶数，整个攒批生命周期内使用同一个值 |
-| `DynamicPartitionCreator` | 动态建分区时同步等待分区级桶数可见后再继续 |
+| writer | 从集群元数据取目标分区的桶数来分配 bucket |
+| 记录批次 | 创建时锚定桶数，整个攒批生命周期内使用同一个值 |
+| 动态建分区 | 同步等待分区级桶数可见后再继续 |
 | 请求构建 | 从 batch 上取出锚定的桶数填入 `routing_bucket_count` proto 字段 |
-| `Sender` | 收到 `STALE_METADATA` 时失败该 batch 并失效元数据，不重试 |
+| 请求发送 | 收到 `STALE_METADATA` 时失败该 batch 并失效元数据，不重试 |
 
-**为什么** `WriteBatch` **要锚定桶数。** 集群元数据是 volatile 不可变快照，刷新时整体替换。如果在算 `bucket_id` 和填 `routing_bucket_count` 之间元数据发生刷新，攒批窗口就可能跨越一次 ALTER：`bucket_id` 按旧布局算出，`routing_bucket_count` 填的却是新布局的值，请求声明和实际路由不再一致。锡定之后两者必然来自同一个快照。
+**为什么记录批次要锚定桶数。** 集群元数据是 volatile 不可变快照，刷新时整体替换。如果在算 `bucket_id` 和填 `routing_bucket_count` 之间元数据发生刷新，攒批窗口就可能跨越一次 ALTER：`bucket_id` 按旧布局算出，`routing_bucket_count` 填的却是新布局的值，请求声明和实际路由不再一致。锚定之后两者必然来自同一个快照。
 
 **为什么动态建分区要同步等。** 在本 FIP 之前，所有分区的桶数都等于表级值，动态建分区可以异步：writer 发出 `createPartition` 后直接用表级桶数分配 bucket，不等分区元数据返回。ALTER 之后，新建分区的桶数可能不同于表级值，writer 不能再用表级桶数，必须等到分区级桶数在元数据中可见后才能正确分配 bucket。多个 writer 同时写同一个新分区时，共享同一次创建请求，都等待同一轮元数据刷新。
 
 #### C.3 读路径
 
-| 组件 | 在读路径上的角色 |
+| 角色 | 职责 |
 | --- | --- |
-| `Lookup` 解析 | 从集群元数据取目标分区的桶数 |
-| `LookupBatch`、`PrefixLookupBatch` | 构造时锚定桶数，请求构建不再重读元数据 |
+| lookup 解析 | 从集群元数据取目标分区的桶数 |
+| lookup 批次 | 构造时锚定桶数，请求构建不再重读元数据 |
 | 请求构建 | 桶数为正时填入 `routing_bucket_count` proto 字段 |
-| `Scanner` | 每次发请求时现读桶数，不锚定 |
-| `ListOffsets`、`TableStats` | 同样现读桶数 |
-| `LookupSender` | 收到 `STALE_METADATA` 时失败该 batch 并失效元数据，不重试 |
+| scanner | 每次发请求时现读桶数，不锚定 |
+| offset / 统计查询 | 同样现读桶数 |
+| 请求发送 | 收到 `STALE_METADATA` 时失败该 batch 并失效元数据，不重试 |
 
-lookup 同样攒批，锚定的理由和 `WriteBatch` 一致。Scanner 不攒批，从取值到发出请求之间没有跨越 ALTER 的窗口，现读即可。
+lookup 同样攒批，锚定的理由和写路径一致。scanner 不攒批，从取值到发出请求之间没有跨越 ALTER 的窗口，现读即可。
 
 **历史分区 lookup 由服务端解析湖桶数。** 历史分区已经从 Fluss 删除，数据只留在湖里，按它被 tier 时的桶数布局。ALTER 之后表级桶数和任何分区级 bucket 数都不再描述这个值，只有湖元数据还知道它。因此这条路径的桶定位由服务端完成：服务端从原始分区的湖快照解析出该桶数，据此定位 key 所属的湖 bucket 再读取。客户端只提供key 和原始分区名，不参与计算 `bucket_id`，`routing_bucket_count` 校验也不适用于历史分区 lookup 请求。
 
@@ -390,7 +390,7 @@ Union-read 测试验证：ALTER 后 Fluss 与湖侧不同分区的桶数各自�
 
 元数据与序列化测试验证：`PartitionRegistration` 序列化 v2 新增字段读写正确；v1 旧数据无 `bucket_count` 时读为 `null`；`TableRegistration` 序列化 v2 新增字段读写正确；v1 旧数据无 `bucket_count_epoch` 时读为 0；`TabletServerMetadataCache` 的 `bucket_count_epoch` 排序，低 `bucket_count_epoch` 的 `UpdateMetadata` 被丢弃；校验在第一次 `UpdateMetadata` 之前的行为。
 
-客户端错误处理测试验证：`Sender` 收到 `STALE_METADATA` 后失败 batch 且不重新入队，失效元数据和 `BucketAssigner`；`LookupSender` 收到 `STALE_METADATA` 后失败 batch 且不进入重试循环；`TABLET_METADATA_NOT_READY` 的重试路径与 `STALE_METADATA` 的快速失败路径区分正确。
+客户端错误处理测试验证：写路径收到 `STALE_METADATA` 后失败 batch 且不重新入队，失效元数据和 bucket assigner；lookup 路径收到 `STALE_METADATA` 后失败 batch 且不进入重试循环；`TABLET_METADATA_NOT_READY` 的重试路径与 `STALE_METADATA` 的快速失败路径区分正确。
 
 Tiering 测试验证：跨多轮 tiering 的每分区桶数 stamp 正确；lake writer 初始化时获得正确的分区级桶数；Fluss 的 `bucket.num` 与 Paimon schema 的 `CoreOptions.BUCKET` 不一致时触发报警。
 

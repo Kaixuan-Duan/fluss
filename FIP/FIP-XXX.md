@@ -98,8 +98,8 @@ Partition-level `bucket_count` (metadata responses):
 
 | Znode | Change |
 | --- | --- |
-| `PartitionRegistration` (`/.../partitions/<name>`) | Adds optional `bucket_count`; serde `VERSION` bumped **1 → 2**. Absent in v1 data → read as `null`. |
-| `TableRegistration` (`/.../tables/<table>`) | Adds `bucket_count_epoch`; serde `VERSION` bumped **1 → 2**. Absent in v1 data → read as `0`, meaning the table has never been ALTERed. |
+| `PartitionRegistration` (`/.../partitions/<name>`) | Adds an optional `bucket_count`. Data written by older versions lacks the field → read as absent. |
+| `TableRegistration` (`/.../tables/<table>`) | Adds `bucket_count_epoch`. Data written by older versions lacks the field → read as `0`, meaning the table has never been ALTERed. |
 
 ### Configuration and DDL
 
@@ -189,7 +189,7 @@ Each znode write is CAS-guarded by the znode version captured at read time: if a
 
 Consequence: no partition can observe the new table-level bucket count without also having its own bucket count. Backfill and table-level update either take effect together or not at all; there is no intermediate state where "the table-level value has changed but an old partition does not yet have a bucket count".
 
-After a successful commit, if the table has auto-partitioning enabled, `AutoPartitionManager`'s cached `TableInfo` is refreshed so that newly auto-created partitions read the new bucket count fresh from ZK and stamp it into their own registration.
+After a successful commit, if the table has auto-partitioning enabled, the auto-partition creator's cached table metadata is refreshed so that newly auto-created partitions are created with the committed bucket count.
 
 #### B.4 Concurrency control
 
@@ -205,7 +205,7 @@ Therefore ALTER and partition creation/deletion are mutually exclusive: no parti
 
 * Lake propagation failure: the entire ALTER has no effect. Lake propagation executes before the Fluss ZK transaction. If the lake is unreachable or the lake catalog throws, the ALTER is aborted directly and the Fluss-side ZK transaction is not executed. Neither side is changed; full rollback. The user re-runs the same ALTER.
 
-* **Lake propagation succeeds but Fluss ZK fails:** sides diverge, error reported, user asked to re-run. The lake side has been changed to `bucket.num` = N, but the Fluss side is unchanged (`bucket.num` = old value, `bucket_count_epoch` unchanged). The ZK transaction is automatically retried, up to 3 times. After 3 retries, a `FlussRuntimeException` is thrown to alert the user. When the user manually re-runs the same ALTER, the lake is re-propagated, but lake propagation is idempotent and produces no side effects (repeatedly setting the same N value). The Fluss-side ZK retries the commit. If the user does not re-run, correctness is not affected (the tiering writer uses the Fluss-side partition-level bucket count to override Paimon's BUCKET), but the two sides remain inconsistent.
+* **Lake propagation succeeds but Fluss ZK fails:** sides diverge, error reported, user asked to re-run. The lake side has been changed to `bucket.num` = N, but the Fluss side is unchanged (`bucket.num` = old value, `bucket_count_epoch` unchanged). The ZK transaction is retried automatically within a bounded number of attempts; after exhaustion the ALTER fails loudly and the user is asked to re-run. When the user manually re-runs the same ALTER, the lake is re-propagated, but lake propagation is idempotent and produces no side effects (repeatedly setting the same N value). The Fluss-side ZK retries the commit. If the user does not re-run, correctness is not affected (the tiering writer uses the Fluss-side partition-level bucket count to override Paimon's BUCKET), but the two sides remain inconsistent.
 
 * The tiering service touches both sides during read/write — it reads the Fluss metadata's table-level bucket count and the Paimon schema; if the two are inconsistent, it alerts the user to re-run the ALTER so both sides converge.
 
@@ -225,8 +225,8 @@ Therefore ALTER and partition creation/deletion are mutually exclusive: no parti
 
 | Scenario | Recovery strategy |
 | --- | --- |
-| ZK transaction sent, coordinator crashes before receiving response | On restart, the coordinator reads the current state from ZK to determine whether it committed: read the table registration; if `bucket.num` = new value N and `bucket_count_epoch` = old+1, it is committed, ALTER is complete; if `bucket.num` = old value and `bucket_count_epoch` = old value, it is uncommitted, ALTER did not take effect, user re-runs. |
-| ZK transaction succeeded, then coordinator crashes | ZK transaction is committed (`bucket.num` = N, `bucket_count_epoch` = old+1, all partition backfills complete). `AutoPartitionManager` refreshes on the next event-processing cycle. No special handling needed. |
+| ZK transaction sent, coordinator crashes before receiving response | On restart, the coordinator reads the current state from ZK to determine whether the transaction committed — the committed state is self-identifying from the table registration. If committed, ALTER is complete; if not, the ALTER did not take effect and the user re-runs. |
+| ZK transaction succeeded, then coordinator crashes | The ZK transaction is committed; dependent components pick up the new state on their next refresh cycle. No special handling needed. |
 
 ### C. The routing contract for read and write paths
 
@@ -238,30 +238,30 @@ The fix: make the routing bucket count part of the request. Every bucket-routed 
 
 #### C.2 Write path
 
-| Component | Role on the write path |
+| Role | Responsibility |
 | --- | --- |
-| `WriterClient` | Gets the target partition's bucket count from cluster metadata to assign buckets |
-| `WriteBatch` | Anchors the bucket count at creation; uses the same value throughout the batch's lifecycle |
-| `DynamicPartitionCreator` | Synchronously waits for the partition-level bucket count to become visible before proceeding |
+| Writer | Gets the target partition's bucket count from cluster metadata to assign buckets |
+| Record batch | Anchors the bucket count at creation; uses the same value throughout the batch's lifecycle |
+| Dynamic partition creation | Synchronously waits for the partition-level bucket count to become visible before proceeding |
 | Request construction | Takes the anchored bucket count from the batch and fills the `routing_bucket_count` proto field |
-| `Sender` | On `STALE_METADATA`, fails the batch and invalidates metadata; does not retry |
+| Request sender | On `STALE_METADATA`, fails the batch and invalidates metadata; does not retry |
 
-**Why `WriteBatch` must anchor the bucket count.** Cluster metadata is a volatile immutable snapshot, replaced wholesale on refresh. If the metadata is refreshed between computing `bucket_id` and filling `routing_bucket_count`, the batching window may straddle an ALTER: `bucket_id` is computed from the old layout, while `routing_bucket_count` carries the new layout's value, and the request declaration no longer matches the actual routing. Anchoring guarantees both come from the same snapshot.
+**Why the record batch must anchor the bucket count.** Cluster metadata is a volatile immutable snapshot, replaced wholesale on refresh. If the metadata is refreshed between computing `bucket_id` and filling `routing_bucket_count`, the batching window may straddle an ALTER: `bucket_id` is computed from the old layout, while `routing_bucket_count` carries the new layout's value, and the request declaration no longer matches the actual routing. Anchoring guarantees both come from the same snapshot.
 
 **Why dynamic partition creation must wait synchronously.** Before this FIP, all partitions had the same bucket count as the table-level value, so dynamic partition creation could be asynchronous: the writer issues `createPartition` and immediately uses the table-level bucket count to assign buckets, without waiting for partition metadata to return. After an ALTER, a new partition's bucket count may differ from the table-level value, so the writer can no longer use the table-level count — it must wait until the partition-level bucket count is visible in the metadata before it can correctly assign buckets. Multiple writers targeting the same new partition share a single creation request and all wait for the same metadata refresh.
 
 #### C.3 Read path
 
-| Component | Role on the read path |
+| Role | Responsibility |
 | --- | --- |
-| `Lookup` resolution | Gets the target partition's bucket count from cluster metadata |
-| `LookupBatch`, `PrefixLookupBatch` | Anchor the bucket count at construction; request builder no longer re-reads metadata |
+| Lookup resolution | Gets the target partition's bucket count from cluster metadata |
+| Lookup batches | Anchor the bucket count at construction; request builder no longer re-reads metadata |
 | Request construction | Fills the `routing_bucket_count` proto field when the bucket count is positive |
-| `Scanner` | Reads the bucket count live on each request; no anchoring |
-| `ListOffsets`, `TableStats` | Also read the bucket count live |
-| `LookupSender` | On `STALE_METADATA`, fails the batch and invalidates metadata; does not retry |
+| Scanner | Reads the bucket count live on each request; no anchoring |
+| Offset / stats queries | Also read the bucket count live |
+| Request sender | On `STALE_METADATA`, fails the batch and invalidates metadata; does not retry |
 
-Lookup also batches, so the anchoring rationale is the same as `WriteBatch`. Scanners do not batch, so there is no window between reading the value and sending the request in which an ALTER could occur; live read suffices.
+Lookup also batches, so the anchoring rationale is the same as the write path. Scanners do not batch, so there is no window between reading the value and sending the request in which an ALTER could occur; live read suffices.
 
 **Historical-partition lookup is resolved by the server.** A historical partition has already been dropped from Fluss; its data lives only in the lake, laid out with the bucket count in effect when it was tiered. After an ALTER, neither the table-level count nor any partition-level bucket count describes this value — only the lake metadata still knows it. The server therefore resolves the tiered bucket count from the original partition's lake snapshot, locates the lake bucket the key belongs to under that count, and reads it. The client only supplies the key and the original partition name; it does not compute `bucket_id`, and routing bucket count validation does not apply to historical-partition lookup requests.
 
@@ -387,7 +387,7 @@ Union-read tests verify: after ALTER, the bucket counts of Fluss and lake-side p
 
 Metadata and serialization tests verify: `PartitionRegistration` serialization v2 new fields read and write correctly; v1 legacy data without `bucket_count` reads as `null`; `TableRegistration` serialization v2 new fields read and write correctly; v1 legacy data without `bucket_count_epoch` reads as 0; `TabletServerMetadataCache` `bucket_count_epoch` ordering, where a lower `bucket_count_epoch` `UpdateMetadata` is discarded; validation behavior before the first `UpdateMetadata`.
 
-Client error handling tests verify: `Sender` fails the batch on `STALE_METADATA` without re-enqueuing, invalidating metadata and `BucketAssigner`; `LookupSender` fails the batch on `STALE_METADATA` without entering the retry loop; the retry path for `TABLET_METADATA_NOT_READY` is correctly distinguished from the fast-fail path for `STALE_METADATA`.
+Client error handling tests verify: the write path fails the batch on `STALE_METADATA` without re-enqueuing, invalidating metadata and the bucket assigner; the lookup path fails the batch on `STALE_METADATA` without entering the retry loop; the retry path for `TABLET_METADATA_NOT_READY` is correctly distinguished from the fast-fail path for `STALE_METADATA`.
 
 Tiering tests verify: per-partition bucket count stamping is correct across multiple tiering rounds; the lake writer receives the correct partition-level bucket count at initialization; an alert is triggered when Fluss's `bucket.num` and the Paimon schema's `CoreOptions.BUCKET` are inconsistent.
 
